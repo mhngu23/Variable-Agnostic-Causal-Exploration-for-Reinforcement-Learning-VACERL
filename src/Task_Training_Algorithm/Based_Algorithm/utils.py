@@ -22,16 +22,6 @@ class ReplayBuffer:
             self.size = len(self.buffer)
         
         indexes = np.random.randint(0, len(self.buffer), size=batch_size)
-        states, actions, rewards, next_states, goals, gamma, dones = [], [], [], [], [], [], []
-        
-        for i in indexes:
-            states.append(np.array(self.buffer[i][0], copy=False))
-            actions.append(np.array(self.buffer[i][1], copy=False))
-            rewards.append(np.array(self.buffer[i][2], copy=False))
-            next_states.append(np.array(self.buffer[i][3], copy=False))
-            goals.append(np.array(self.buffer[i][4], copy=False))
-            gamma.append(np.array(self.buffer[i][5], copy=False))
-            dones.append(np.array(self.buffer[i][6], copy=False))
-        
-        return np.array(states), np.array(actions), np.array(rewards), np.array(next_states), np.array(goals),  np.array(gamma), np.array(dones)
-    
+        transitions = zip(*[self.buffer[i] for i in indexes])
+
+        return tuple(np.array(item) for item in transitions)

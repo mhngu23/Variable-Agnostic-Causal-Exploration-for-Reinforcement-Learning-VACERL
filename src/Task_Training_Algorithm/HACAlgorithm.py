@@ -12,8 +12,7 @@ def train_and_evaluate(configuration, train_env, evaluate_env, training_config, 
     # env_name = "MountainCarContinuous-v0"
     
     save_episode = 10               # keep saving every n episodes
-    # 20,000,000
-    max_episodes = 100000             # max num of training episodes
+    max_episodes = configuration["total_timestep"]             # max num of training episodes
     random_seed = 0
     render = False
     
@@ -62,7 +61,7 @@ def train_and_evaluate(configuration, train_env, evaluate_env, training_config, 
     # DDPG parameters:
     gamma = 0.95                # discount factor for future rewards
     n_iter = 100                # update policy n_iter times in one DDPG update
-    batch_size = 100            # num of transitions sampled from replay buffer
+    batch_size = 1024           # num of transitions sampled from replay buffer
     lr = 0.001
     
     
@@ -188,7 +187,7 @@ def train_and_evaluate_loop(j, configuration, train_env, evaluate_env, training_
     # DDPG parameters:
     gamma = 0.95                # discount factor for future rewards
     n_iter = 100                # update policy n_iter times in one DDPG update
-    batch_size = 100            # num of transitions sampled from replay buffer
+    batch_size = 1024           # num of transitions sampled from replay buffer
     lr = 0.001
     
     filename_subgoal = "log_subgoal_{}_{}_{}.csv".format(configuration['env_name'], configuration["algorithm"], configuration['train_datetime'])
@@ -213,7 +212,7 @@ def train_and_evaluate_loop(j, configuration, train_env, evaluate_env, training_
             writer = csv.writer(csvfile)
             writer.writerow(headers)
 
-    t = int(max_episodes * (j-1) + j)
+    t = int(max_episodes * (j-1) + 1)
     end = int(max_episodes + t) 
 
     directory = "./preTrained/{}/{}/{}level/".format(configuration["env_name"], configuration["algorithm"], k_level) 

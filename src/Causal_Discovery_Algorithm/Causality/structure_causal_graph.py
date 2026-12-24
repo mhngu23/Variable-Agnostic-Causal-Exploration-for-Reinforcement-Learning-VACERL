@@ -5,283 +5,151 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-FROZEN_LAKE_ENV = ["4x4FL", "8x8FL", "4x4FL_noisy_TV", "8x8FL_noisy_TV"]
 
 def init(module, weight_init, bias_init, gain=1):
     weight_init(module.weight.data, gain=gain)
     bias_init(module.bias.data)
     return module
 
-def normalize_vector(vector):
-    # Convert the vector to a NumPy array for easy mathematical operations
-    vector_array = np.array(vector)
-
-    # Find the minimum and maximum values in the vector
-    min_val = np.min(vector_array)
-    max_val = np.max(vector_array)
-
-    # Normalize the vector to be between 0 and 1
-    normalized_vector = (vector_array - min_val) / (max_val - min_val)
-
-    return normalized_vector.tolist()
-
-class StructureParams(nn.Module):
-    def __init__(self, numbers_of_object, attention_ranking, device):
-        super(StructureParams, self).__init__() 
-        self.device = device
-        self.attention_ranking = attention_ranking
-        # Init the self.numbers_of_variable * self.numbers_of_variable matrix with 0 value for update
-        edge_params = torch.nn.Parameter(torch.rand((numbers_of_object, numbers_of_object)))
-        # Register the original list of params
-        self.register_parameter('edge_params', edge_params)
 
 class FunctionalNet(nn.Module):
-    def __init__(self, numbers_of_object, attention_ranking, device):
+    """
+    Generating function f with functional parameter delta: a 3-layer MLP (hidden size 512).
+
+    One network is shared by all variables. f_{delta, i} is specialised to variable i by row i of the
+    adjacency matrix, which decides which of the preceding steps reach the network.
+    """
+
+    def __init__(self, step_dim, hidden_size=512):
         super(FunctionalNet, self).__init__()
 
-        init_ = lambda m: init(m, nn.init.orthogonal_, lambda x: nn.init.
-                               constant_(x, 0), np.sqrt(2))
-        
-        self.numbers_of_object = numbers_of_object
-        self.attention_ranking = attention_ranking
-        self.device = device
+        init_ = lambda m: init(m, nn.init.orthogonal_, lambda x: nn.init.constant_(x, 0), np.sqrt(2))
 
-        input_size = len(attention_ranking[0]) 
-        hidden_size = 512
-        output_size = len(attention_ranking[0]) 
+        self.step_dim = step_dim
         self.fs = nn.Sequential(
-                init_(nn.Linear(input_size, hidden_size)),
+                init_(nn.Linear(step_dim, hidden_size)),
                 nn.LeakyReLU(negative_slope = 0.1),
                 init_(nn.Linear(hidden_size, hidden_size)),
                 nn.LeakyReLU(negative_slope = 0.1),
-                init_(nn.Linear(hidden_size, hidden_size)),
-                nn.LeakyReLU(negative_slope = 0.1),
-                init_(nn.Linear(hidden_size, output_size)))       
-                
-       
-    def forward(self, inputs, structure_params, output_index, input_index):
+                init_(nn.Linear(hidden_size, step_dim)))
+
+    def forward(self, steps, owner, is_parent, batch_size):
         """
-        inputs (list(tuple)): sequence of (state, action) pairs
+        steps (N, step_dim): the preceding steps of every sample in the batch, concatenated.
+        owner (N,): the sample in the batch that each step belongs to.
+        is_parent (N,): True if the step belongs to the parental set of its sample's target.
+
+        Steps outside the parental set are masked out. The prediction is the average over the parental
+        steps; a target without any parental step is predicted from an all-zero input.
         """
-        inputs_t = torch.tensor(inputs).to(self.device)
+        steps, owner = steps[is_parent], owner[is_parent]
 
-        inputs_t = inputs_t * structure_params[output_index][input_index].to(self.device).unsqueeze(dim=-1)
+        output = torch.zeros(batch_size, self.step_dim, device=steps.device)
+        output = output.index_add(0, owner, self.fs(steps))
+        count = torch.bincount(owner, minlength=batch_size).unsqueeze(-1)
+        empty_prediction = self.fs(torch.zeros(1, self.step_dim, device=steps.device))
 
-        output = self.fs(inputs_t)
+        return torch.where(count > 0, output / count.clamp(min=1), empty_prediction)
 
-        return output
 
 class SCM:
-    def __init__(self, configuration, number_of_objects, attention_ranking, device):
+    def __init__(self, configuration, number_of_objects, episodes, device):
         """
         configuration: (dict) The dictionary of args configuration.
-        number_of_objects: (int) The number of state that will be consider as object for causal discovery.
-        attention_ranking: (list) A list of attention ranking the contribution of each object to the goal in order from low to high.
-        
+        number_of_objects: (int) The number of variables M, i.e. the size of S_COAS.
+        episodes: (list) Buffer B*. Each episode is a pair (steps, indexes): the (o, a) vectors, and I(o, a),
+        the position of each step in S_COAS.
         """
-
         self.device = device
-        self.attention_ranking = attention_ranking
-        
-        # Init the two networks for Structure and Functional Parameter
-        self.f_nets = FunctionalNet(number_of_objects, self.attention_ranking, device).to(device)
-        self.s_params = StructureParams(number_of_objects, self.attention_ranking, device).to(device)
-        
-        self.criterion = nn.MSELoss() 
+        self.episodes = [(torch.tensor(np.array(steps), dtype=torch.float32, device=device),
+                          torch.tensor(indexes, dtype=torch.long, device=device)) for steps, indexes in episodes]
 
-        # Init the two optimizers
-        self.f_optimizer = torch.optim.Adam(self.f_nets.parameters(), lr=configuration["f_lr"]) 
-        self.s_optimizer = torch.optim.Adam(self.s_params.parameters(), lr= configuration["s_lr"]) 
-        
-        self.training_f =  configuration["training_f"]
+        # Every step from the 2nd one is predicted from the steps that lead to it
+        self.samples = [(k, t) for k, (_, indexes) in enumerate(self.episodes) for t in range(1, len(indexes))]
+
+        self.batch_size = configuration["batch_size"]
+        self.training_f = configuration["training_f"]
         self.training_s = configuration["training_s"]
+        self.beta = configuration["s_lr"]
 
-        # Best Model
-        self.best_s_param = None
-        self.best_f_param = None
-        self.best_loss = float('inf')
+        if configuration["eta_update"] not in ("paper", "descent"):
+            raise ValueError(f"Unknown eta_update: {configuration['eta_update']}")
+        self.eta_sign = 1 if configuration["eta_update"] == "paper" else -1
 
-    def sample_configuration(self):
-        # Apply sigmoid and bernoulli
-        structure_params = torch.bernoulli(torch.sigmoid(self.s_params.edge_params))
-        e = torch.eye(structure_params.shape[0], device = structure_params.device).bool()
-        structure_params = structure_params.masked_fill(e, 1)
-        return structure_params.to(self.device)
-    
+        self.f_nets = FunctionalNet(self.episodes[0][0].shape[1]).to(device)
+        self.f_optimizer = torch.optim.Adam(self.f_nets.parameters(), lr=configuration["f_lr"])
 
-    def train_f(self, env_name, X, y, loss_list_f, accuracy_f, batch_size, wandb):
-        for param in self.f_nets.parameters():
-            param.requires_grad = True
+        # Structural parameter: eta[i][j] is the causality from variable X_j to variable X_i
+        self.eta = torch.rand((number_of_objects, number_of_objects), device=device)
 
+    def sample_graph(self, eta):
+        return torch.bernoulli(torch.sigmoid(eta))
+
+    def sample_batch(self):
+        samples = random.choices(self.samples, k=self.batch_size)
+        lengths = torch.tensor([t for _, t in samples], device=self.device)
+
+        steps = torch.cat([self.episodes[k][0][:t] for k, t in samples])
+        causes = torch.cat([self.episodes[k][1][:t] for k, t in samples])
+        owner = torch.repeat_interleave(torch.arange(len(samples), device=self.device), lengths)
+
+        targets = torch.stack([self.episodes[k][0][t] for k, t in samples])
+        effects = torch.stack([self.episodes[k][1][t] for k, t in samples])
+        return steps, causes, owner, targets, effects
+
+    def compute_loss(self, steps, causes, owner, targets, effects, edges):
+        """
+        MSE of every sample. edges (batch, M): row I(target) of the graph used for each sample.
+        """
+        # A variable is not its own cause
+        is_parent = (edges[owner, causes] == 1) & (causes != effects[owner])
+        prediction = self.f_nets(steps, owner, is_parent, len(targets))
+        return ((prediction - targets) ** 2).mean(dim=-1)
+
+    def train_f(self, wandb):
+        """Fix eta and optimise delta."""
+        loss = None
         for _ in tqdm(range(self.training_f)):
-            batch_index = [random.randint(0, len(X)-1) for _ in range(batch_size)]
-            sample_structure_params = self.sample_configuration().detach()
+            graph = self.sample_graph(self.eta)
+            steps, causes, owner, targets, effects = self.sample_batch()
 
-            data_x = [X[index] for index in batch_index]
-            data_y = [y[index] for index in batch_index]
+            loss = self.compute_loss(steps, causes, owner, targets, effects, graph[effects]).mean()
 
-            sample_structure_params = (1 - sample_structure_params)
-
-            # Training loop
-            correct = 0
-            loss = 0
             self.f_optimizer.zero_grad()
-            for input_sequence, target_output in zip(data_x, data_y):
-                # Get the index of the output in the target ranking
-                if env_name in FROZEN_LAKE_ENV:
-                    input_index = [self.attention_ranking.index(input) for input in input_sequence]
-                    output_index = self.attention_ranking.index(target_output)
-                else:          
-                    input_index = [self.attention_ranking.index(tuple(input)) for input in input_sequence]
-                    output_index = self.attention_ranking.index(tuple(target_output))
-
-                target_output_t = torch.tensor(target_output).float().to(self.device)
-
-                predict_output = self.f_nets.forward(input_sequence, sample_structure_params, output_index, input_index)
-                
-                # Calculate cross-entropy loss
-                loss +=  self.criterion(predict_output, target_output_t)
-
-                predict_output = torch.mean(predict_output, dim=0)   
-
-                target_output = np.round(target_output_t.cpu().detach().numpy()).astype(int)
-                predict_output = np.round(predict_output.cpu().detach().numpy()).astype(int)
-
-                # element wise comparison between 2 vectors
-                if np.array_equal(target_output, predict_output):
-                    correct += 1
-
-            
             loss.backward()
             self.f_optimizer.step()
 
-            # calculate the average_loss per batch
-            loss_list_f.append(loss.item()/batch_size)
-            
-            # calculate the accuracy per batch
-            accuracy = correct / batch_size * 100
-            accuracy_f.append(accuracy)
-            correct = 0 
+            wandb.log({"loss_f": loss.item()})
 
-            wandb.log({"loss_f": loss.item()/batch_size})
+    @torch.no_grad()
+    def train_s(self, wandb):
+        """
+        Fix delta and optimise eta with
+            eta_ij = eta_ij - beta * sum_h (sigmoid(eta_ij) - e_ij^(h)) * L_{delta, G^(h), i}
 
-    
-    def train_s(self, env_name, X, y, loss_list_s, accuracy_s, batch_size, wandb):
+        One graph G^(h) is drawn for every sample. Only variables X_j that occur before the target are
+        updated, because a cause has to precede its effect.
 
-        # Freezing update of f_nets
-        for param in self.f_nets.parameters():
-            param.requires_grad = False
-        
-        for _ in tqdm(range(self.training_s)):                                             
-            batch_index = [random.randint(0, len(X)-1) for _ in range(batch_size)]
+        With L being the MSE, this formula moves eta towards the graphs with a HIGHER loss, since
+        d E[L] / d eta_ij = E[(e_ij - sigmoid(eta_ij)) * L]. eta_update = "descent" flips the sign, so that the
+        loss is minimised. (In Ke et al., where the formula comes from, L is a likelihood.)
+        """
+        for _ in tqdm(range(self.training_s)):
+            steps, causes, owner, targets, effects = self.sample_batch()
+            edges = self.sample_graph(self.eta[effects])
 
-            data_x = [X[index] for index in batch_index]
-            data_y = [y[index] for index in batch_index]
+            loss = self.compute_loss(steps, causes, owner, targets, effects, edges)
 
-            # Training loop
-            correct = 0
-            loss = 0 
-            for input_sequence, target_output in zip(data_x, data_y):
+            occurs = torch.zeros_like(edges)
+            occurs[owner, causes] = 1
 
-                # Clear the gradient at all edges
-                self.s_params.edge_params.grad = torch.zeros_like(self.s_params.edge_params)
-                
-                # Get the index of the output in the target ranking
-                if env_name in FROZEN_LAKE_ENV:
-                    input_index = [self.attention_ranking.index(input) for input in input_sequence]
-                    output_index = self.attention_ranking.index(target_output)
-                else:
-                    input_index = [self.attention_ranking.index(tuple(input)) for input in input_sequence]
-                    output_index = self.attention_ranking.index(tuple(target_output))
+            update = (torch.sigmoid(self.eta[effects]) - edges) * loss.unsqueeze(-1) * occurs
+            self.eta.index_add_(0, effects, update, alpha=-self.beta * self.eta_sign)
 
-                target_output_t = torch.tensor(target_output).float().to(self.device)
+            wandb.log({"loss_s": loss.mean().item()})
 
-                predict_output = self.f_nets.forward(input_sequence, self.s_params.edge_params, output_index, input_index)
-            
-                loss += self.criterion(predict_output, target_output_t) 
-                
-                predict_output = torch.mean(predict_output, dim=0)                
-                target_output = np.round(target_output_t.cpu().detach().numpy()).astype(int)
-                predict_output = np.round(predict_output.cpu().detach().numpy()).astype(int)
-
-                # Element wise comparison between 2 vectors
-                if np.array_equal(target_output, predict_output):
-                    correct += 1
-                    
-            # Calculate regularize loss 
-            siggamma = self.s_params.edge_params.sigmoid()
-            # Lmaxent  = ((siggamma)*(1-siggamma)).sum().mul(-0.05)
-            Lsparse  = siggamma.sum().mul(0.05) 
-            loss = loss + Lsparse
-            loss = loss
-
-            if loss <= self.best_loss:
-                self.best_f_param = self.f_nets
-                self.best_s_param = self.s_params
-                
-            loss.backward()
-            self.s_optimizer.step()
-
-            # Taking the average loss of one batch
-            loss_list_s.append(loss.item()/batch_size)
-
-            # Taking the accuracy of one batch
-            accuracy = correct / batch_size * 100
-            accuracy_s.append(accuracy)
-            correct = 0 
-            
-            # wandb.log({"loss_s": loss/batch_size, "accuracy_s": accuracy})
-            wandb.log({"loss_s": loss/batch_size})
-    
-    def test(self, test_set, env_name):
-
-        edge_params_sigmoid = torch.sigmoid(self.best_s_param.edge_params).detach()
-        for i in range(len(edge_params_sigmoid)):   
-            for j in range(len(edge_params_sigmoid)):
-                if edge_params_sigmoid[i][j] > edge_params_sigmoid[j][i]:
-                    edge_params_sigmoid[j][i] = 0
-                else:
-                    edge_params_sigmoid[i][j] = 0
-        
-        thresholds = [0.55, 0.6, 0.65, 0.7]
-        highest_accuracy_threshold = 0.5
-        highest_accuracy = 0
-        
-        for threshold in thresholds:
-            edge_params_sigmoid_after = torch.where(edge_params_sigmoid > threshold, torch.tensor(1), torch.tensor(0))
-            edge_params_sigmoid_after = torch.tensor(edge_params_sigmoid_after).float().to(self.device)
-            count = 0
-            correct = 0
-            for input_sequence, target_output in zip(test_set[0], test_set[1]):
-                count += 1
-
-                if env_name in FROZEN_LAKE_ENV:
-                    input_index = [self.attention_ranking.index(input) for input in input_sequence]
-                    output_index = self.attention_ranking.index(target_output)
-                else:
-                    input_index = [self.attention_ranking.index(tuple(input)) for input in input_sequence]
-                    output_index = self.attention_ranking.index(tuple(target_output))            
-                
-                target_output_t = torch.tensor(target_output).float().to(self.device)
-                predict_output = self.best_f_param.forward(input_sequence, edge_params_sigmoid_after, output_index, input_index)
-                
-                predict_output = torch.mean(predict_output, dim=0)   
-
-                target_output = np.round(target_output_t.cpu().detach().numpy()).astype(int)
-                predict_output = np.round(predict_output.cpu().detach().numpy()).astype(int)
-
-                if np.array_equal(target_output, predict_output):
-                    correct += 1
-
-            # Calculate and compare accuracy
-            accuracy = correct / count * 100
-            print(f"The accuracy of {threshold} on the test_set is {accuracy}")
-            if accuracy > highest_accuracy:
-                highest_accuracy_threshold = threshold
-                highest_accuracy = accuracy
-            else:
-                continue
-
-        return highest_accuracy_threshold
-
-            
+    def get_graph(self, causality_threshold):
+        """
+        e_ij = 1 if eta_ij > eta_ji and sigmoid(eta_ij) > causality_threshold, else 0.
+        """
+        return ((self.eta > self.eta.T) & (torch.sigmoid(self.eta) > causality_threshold)).int()

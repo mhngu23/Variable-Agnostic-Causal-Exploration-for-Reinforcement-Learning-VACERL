@@ -38,5 +38,5 @@ def train_and_evaluate(configuration, train_env, evaluate_env, training_config, 
 		)
 		
 	
-	return policy, train_env.data_storage 
+	return policy, data_storage 
 	

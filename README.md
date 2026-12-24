@@ -51,16 +51,28 @@ Biases; use `wandb offline` to keep the logs local.
 VACERL with an intrinsic reward, on a grid world:
 
 ```bash
-python main.py --env MG_1 --algorithm Updated --seed_type multi --render-mode rgb_array \
-  --reward 0.0001 --buffer-size-causal-discovery 50 --number_attention 70 \
-  --state_diff_attention 0.9 --state_diff_policy 0.85 \
-  --alteration-index 10 --training_f 600 --training_s 600 \
-  --total_timestep 10000000 --head_timestep 500000 --loop 20
+python main.py --env MG_1 --algorithm Updated --seed_type multi --buffer-size-causal-discovery 50
 ```
+
+The other options default to the hyperparameters in Supp. D of the paper, including the ones that are tuned for each
+environment (`--head_timestep`, `--number_attention`, `--policy_timestep`, `--total_timestep`).
+
+The names of the environments differ from the paper:
+
+| Paper | `--env` | Paper | `--env` |
+|---|---|---|---|
+| MG-1 | `MG_5` | MH-1 | `MH_1` |
+| MG-2 | `MG_1` | MH-2 | `MH_8` |
+| MG-3 | `MG_2` | MH-3 | `MH_3` |
+| MG-4 | `MG_3` | MH-4 | `MH_10` |
+
+The update of the structural parameter η defaults to the direction that minimises the MSE loss. As printed in the
+paper, the formula has the opposite sign, which increases the loss; `--eta_update paper` runs that version.
 
 | `--algorithm` | What it runs | Environments |
 |---|---|---|
 | `Updated` | PPO with VACERL's causal intrinsic reward | `4x4FL`, `8x8FL`, `MG_*`, `MH_*` |
+| `ATTENTION` | Baseline: PPO with the attention scores as intrinsic reward | `4x4FL`, `8x8FL`, `MG_*`, `MH_*` |
 | `HAC_U`, `HAC_U_loop` | Hierarchical agent with VACERL's causal subgoals, discovered once or repeatedly | `R_*` |
 | `Based` | Baseline: PPO | `4x4FL`, `8x8FL`, `MG_*`, `MH_*` |
 | `HER`, `HAC` | Baselines: hindsight replay, hierarchical actor-critic | `R_*` |

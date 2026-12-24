@@ -51,52 +51,62 @@ def train_function(env, args):
         "image_encoding_buffer": [],
         "obs_pos_mapping": {},
         "image_mapping": {},
+        "step_count": {}, # Number of times that each crucial step is encountered
+        "subgoal_probability": {}, # Probability of sampling each node of the causal tree as a subgoal
     }
+
+    for directory in ["model", f"Results/ATTENTION_result/{args.env}/img", f"Results/Causal_Discovery_result/{args.env}/img",
+                      "Results/Task_Training_result", f"preTrained/{args.env}/{args.algorithm}/3level"]:
+        os.makedirs(directory, exist_ok=True)
 
     model_dict = {"attention_model" : False,
                   "encoding_model": False}
 
-    total_timesteps = args.total_timestep
-    loop = args.loop
+    total_timesteps = configuration["total_timestep"]
+    policy_timesteps = configuration["policy_timestep"]
+    loop = configuration["loop"]
     seed_type = args.seed_type
 
     if configuration["algorithm"] == "Based":
+        # A separate environment, so that the evaluation does not interrupt the training episodes
+        eval_env = main_utils.get_based_environment(args)
         training_config, run = main_utils.get_training_config(configuration, total_timesteps=total_timesteps)
         if configuration["env_name"] not in MH_ENV:
-            train_env, eval_env = reseed_wrapper(env, env, seed_type)
+            train_env, eval_env = reseed_wrapper(env, eval_env, seed_type)
             policy, _ = PPOAlgorithm.train_and_evaluate(configuration, train_env, eval_env, training_config, run,  data_storage=data_storage)
         else:
-            policy, _ = PPOAlgorithm.train_and_evaluate(configuration, env, env, training_config, run,  data_storage=data_storage)
+            policy, _ = PPOAlgorithm.train_and_evaluate(configuration, env, eval_env, training_config, run,  data_storage=data_storage)
         run.finish()
             
-    elif configuration["algorithm"] == "Updated":
+    elif configuration["algorithm"] in ["Updated", "ATTENTION"]:
         run = None
         policy = None
         wandb_reward_run = None
         intrinsic_reward = {}
-        for j in range(1, loop):
+        trained_timesteps = 0
+        for j in range(loop):
+            # Train Causal Discovery. The first iteration starts by collecting successful trajectories with a random policy
+            if j == 0 or data_storage["replay_buffer"] != []:
+                wandb_reward_run = main_utils.get_wandb_reward_config(wandb_reward_run)
+                intrinsic_reward, model_dict = discover_subgoal_hierarchy(j, env, data_storage, configuration, model_dict, wandb_reward_run)
+
             # Train and Evaluate Task 
-            training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=total_timesteps/loop, policy=policy)
-            update_training_env = main_utils.get_update_training_environment(args, configuration, intrinsic_reward, data_storage, model_dict)
-            
+            timesteps = min(policy_timesteps, configuration["training_timestep"] - trained_timesteps)
+            trained_timesteps += timesteps
+            training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=timesteps, policy=policy)
+            train_env = main_utils.get_update_training_environment(args, configuration, intrinsic_reward, data_storage, model_dict)
+            eval_env = env
+
             if configuration["env_name"] not in MH_ENV:
-                train_env, eval_env = reseed_wrapper(update_training_env, env, seed_type)
-                policy, data_storage = PPOAlgorithm.train_and_evaluate(configuration, update_training_env, eval_env, training_config, run,  policy, data_storage)
-            else:
-                policy, data_storage = PPOAlgorithm.train_and_evaluate(configuration, update_training_env, env, training_config, run,  policy, data_storage)
+                train_env, eval_env = reseed_wrapper(train_env, env, seed_type)
+            policy, data_storage = PPOAlgorithm.train_and_evaluate(configuration, train_env, eval_env, training_config, run,  policy, data_storage)
             
             run.finish()
-
-            # Train Causal Discovery
-            if data_storage["replay_buffer"] != []:
-                wandb_reward_run = main_utils.get_wandb_reward_config(wandb_reward_run)    
-                intrinsic_reward, model_dict = discover_subgoal_hierarchy(j, env, data_storage, configuration, model_dict, wandb_reward_run) 
-
 
     elif configuration["algorithm"] == "HER":
         assert args.env in R_ENV, "Only test for R environments."
         training_config, run = main_utils.get_training_config(configuration, total_timesteps=total_timesteps)
-        policy, _ = HERAlgorithm.train_and_evaluate(configuration, env, env, training_config, run,  data_storage=data_storage)
+        policy, _ = HERAlgorithm.train_and_evaluate(configuration, env, main_utils.get_based_environment(args), training_config, run,  data_storage=data_storage)
         run.finish()
 
     elif configuration["algorithm"] == "HAC":
@@ -105,7 +115,7 @@ def train_function(env, args):
         policy = None
         wandb_reward_run = None
         intrinsic_reward = {}
-        training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=total_timesteps/loop, policy=policy)
+        training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=policy_timesteps, policy=policy)
         training_config["policy_type"] = "MultiInputPolicy"
         training_env = main_utils.get_update_training_environment(args, configuration, intrinsic_reward, data_storage, model_dict)
     
@@ -124,7 +134,7 @@ def train_function(env, args):
             intrinsic_reward, model_dict = discover_subgoal_hierarchy(j, env, data_storage, configuration, model_dict, wandb_reward_run) 
             
             # Train and Evaluate Task 
-            training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=total_timesteps/loop, policy=policy)
+            training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=policy_timesteps, policy=policy)
             training_config["policy_type"] = "MultiInputPolicy"
             training_env = main_utils.get_update_training_environment(args, configuration, intrinsic_reward, data_storage, model_dict)
     
@@ -139,16 +149,17 @@ def train_function(env, args):
         policy = None
         wandb_reward_run = None
         intrinsic_reward = {}
-        for j in range(1, loop):
+        # The first iteration trains HAC without causal subgoals, to collect successful trajectories
+        for j in range(1, loop+1):
             # Train and Evaluate Task 
-            training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=total_timesteps/loop, policy=policy)
+            training_config, run = main_utils.get_training_config(configuration, run=run, total_timesteps=policy_timesteps, policy=policy)
             training_config["policy_type"] = "MultiInputPolicy"
             training_env = main_utils.get_update_training_environment(args, configuration, intrinsic_reward, data_storage, model_dict)
     
             policy, data_storage = HACAlgorithm.train_and_evaluate_loop(j, configuration, training_env, env, training_config, run,  policy, data_storage)
 
             # Train Causal Discovery
-            if data_storage["replay_buffer"] != []:
+            if j < loop and data_storage["replay_buffer"] != []:
                 wandb_reward_run = main_utils.get_wandb_reward_config(wandb_reward_run)
                 intrinsic_reward, model_dict = discover_subgoal_hierarchy(j, env, data_storage, configuration, model_dict, wandb_reward_run) 
             

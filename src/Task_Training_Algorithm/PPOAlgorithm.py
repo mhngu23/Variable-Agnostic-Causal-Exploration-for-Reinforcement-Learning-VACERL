@@ -14,10 +14,14 @@ def train_and_evaluate(configuration, train_env, evaluate_env, training_config, 
 
 	Wandb_Callback, Eval_Callback = get_callback(configuration, evaluate_env, algo_name, data_storage)
 
+	if policy is not None:
+		# Otherwise the policy keeps training in the environment of the first iteration, with outdated causal rewards
+		policy.set_env(train_env)
+
 	if policy is None and (configuration["env_name"] in VECTORIZED_ENV or configuration["env_name"] in MH_ENV or configuration["env_name"] in R_ENV):
-		policy = PPO(policy=training_config["policy_type"], env=train_env, verbose=1, tensorboard_log=configuration["root_logdir"], ent_coef=0.005)
+		policy = PPO(policy=training_config["policy_type"], env=train_env, verbose=1, tensorboard_log=configuration["root_logdir"], ent_coef=0.001)
 	if policy is None and configuration["env_name"] not in VECTORIZED_ENV:
-		policy = PPO(policy=training_config["policy_type"], env=train_env, verbose=1, policy_kwargs=get_policy_kwargs(), tensorboard_log=configuration["root_logdir"], ent_coef=0.005)
+		policy = PPO(policy=training_config["policy_type"], env=train_env, verbose=1, policy_kwargs=get_policy_kwargs(), tensorboard_log=configuration["root_logdir"], ent_coef=0.001)
 	
 	if configuration["algorithm"] == "Updated" or configuration["algorithm"] == "ATTENTION":
 		policy.learn(
@@ -35,5 +39,5 @@ def train_and_evaluate(configuration, train_env, evaluate_env, training_config, 
 		)
 		
 	
-	return policy, train_env.data_storage 
+	return policy, data_storage 
 	

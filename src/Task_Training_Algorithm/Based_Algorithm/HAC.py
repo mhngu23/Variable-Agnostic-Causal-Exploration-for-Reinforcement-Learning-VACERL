@@ -4,7 +4,6 @@ from src.Task_Training_Algorithm.Based_Algorithm.DDPG import DDPG
 from src.Task_Training_Algorithm.Based_Algorithm.utils import ReplayBuffer
 import copy
 import csv
-import random
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -81,26 +80,14 @@ class HAC:
                 # add noise or take random action if not subgoal testing
                 if training_mode == True:
                     if not is_subgoal_test:
-                        if np.random.random_sample() > 0.3:
+                        # Subgoals are sampled randomly 20% of the time
+                        if np.random.random_sample() > 0.2:
                             action = action + np.random.normal(0, self.exploration_state_noise)
                             action = action.clip(self.state_clip_low, self.state_clip_high)
                         else:
-                            # Testing using HAC_U
-                            if configuration["algorithm"] == "HAC_U":
-                                # if np.random.random_sample() > 0.3:
-                                if np.random.random_sample() > 0.5:
-                                # if np.random.random_sample() > 0.7:
-                                # if np.random.random_sample() > 0.9:
-                                    action = np.random.uniform(self.state_clip_low, self.state_clip_high) 
-                                else:
-                                    if len(env.causal_subgoals) > 0:
-                                        # intrinsic_reward_key = list(env.intrinsic_reward.keys())[1:]
-                                        # key = random.choice(intrinsic_reward_key)
-                                        key = random.choice(env.causal_subgoals)
-                                        action = data_storage["obs_pos_mapping"].get(key) 
-                                        action = action.clip(self.state_clip_low, self.state_clip_high)
-                                    else:
-                                        action = np.random.uniform(self.state_clip_low, self.state_clip_high)        
+                            # Replace a fraction of the random subgoals with nodes of the causal tree
+                            if configuration["algorithm"] == "HAC_U" and np.random.random_sample() < configuration["causal_subgoal_ratio"] and env.has_causal_subgoal():
+                                action = env.sample_causal_subgoal().clip(self.state_clip_low, self.state_clip_high)
                             # Sample randomly epsilon
                             else:
                                 action = np.random.uniform(self.state_clip_low, self.state_clip_high)
@@ -530,26 +517,14 @@ class HAC_Loop:
                 # add noise or take random action if not subgoal testing
                 if training_mode == True:
                     if not is_subgoal_test:
-                        if np.random.random_sample() > 0.3:
+                        # Subgoals are sampled randomly 20% of the time
+                        if np.random.random_sample() > 0.2:
                             action = action + np.random.normal(0, self.exploration_state_noise)
                             action = action.clip(self.state_clip_low, self.state_clip_high)
                         else:
-                            # Testing using HAC_U
-                            if configuration["algorithm"] == "HAC_U_loop":
-                                if np.random.random_sample() > 0.5:
-                                    action = np.random.uniform(self.state_clip_low, self.state_clip_high) 
-                                else:
-                                    # if len(env.intrinsic_reward) > 1:
-                                    #     intrinsic_reward_key = list(env.intrinsic_reward.keys())[1:]
-                                    #     key = random.choice(intrinsic_reward_key)
-                                    if len(env.causal_subgoals) > 0:
-                                        # intrinsic_reward_key = list(env.intrinsic_reward.keys())[1:]
-                                        # key = random.choice(intrinsic_reward_key)
-                                        key = random.choice(env.causal_subgoals)
-                                        action = data_storage["obs_pos_mapping"].get(key) 
-                                        action = action.clip(self.state_clip_low, self.state_clip_high)
-                                    else:
-                                        action = np.random.uniform(self.state_clip_low, self.state_clip_high)        
+                            # Replace a fraction of the random subgoals with nodes of the causal tree
+                            if configuration["algorithm"] == "HAC_U_loop" and np.random.random_sample() < configuration["causal_subgoal_ratio"] and env.has_causal_subgoal():
+                                action = env.sample_causal_subgoal().clip(self.state_clip_low, self.state_clip_high)
                             # Sample randomly epsilon
                             else:
                                 action = np.random.uniform(self.state_clip_low, self.state_clip_high)

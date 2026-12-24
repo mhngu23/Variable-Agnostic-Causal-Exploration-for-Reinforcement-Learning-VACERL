@@ -10,11 +10,11 @@ MH_ENV = ["MH_1", "MH_2", "MH_3", "MH_4", "MH_5", "MH_6", "MH_7", "MH_8", "MH_9"
 
 def image_normalize(image, env_name):
     if env_name in MH_ENV:
-        normalized_image = image/np.max(image)
+        normalized_image = image/max(np.max(image), 1)
         image = torch.tensor(normalized_image, dtype=torch.float32)
         image = image.unsqueeze(0) 
     else:
-        normalized_image = image/np.max(image)
+        normalized_image = image/max(np.max(image), 1)
         image = torch.tensor(normalized_image, dtype=torch.float32)
         # image = image.permute(2, 0, 1) # Shape (7,7,3)
         image = image.reshape(3, 7, 7)
@@ -145,8 +145,7 @@ def train_encoder(model_dict, image_encoding_buffer, env_name, algorithm, train_
         # index = 20000//len(image_encoding_buffer)
         index = 3
     else:
-        index = 20000//len(image_encoding_buffer)
-        # index = 1
+        index = max(1, 20000//len(image_encoding_buffer))
 
     for i in tqdm(range(index)):
         for image in image_encoding_buffer:
@@ -174,7 +173,7 @@ def train_encoder(model_dict, image_encoding_buffer, env_name, algorithm, train_
             #     best_loss = loss
             #     model_dict["encoding_model"] = model
 
-            print(loss)
+            optimizer.zero_grad()
             loss.backward()
             optimizer.step()        
             wandb.log({"loss_encoding": loss})

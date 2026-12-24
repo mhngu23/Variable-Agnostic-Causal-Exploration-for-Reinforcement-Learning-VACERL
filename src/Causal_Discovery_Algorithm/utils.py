@@ -3,9 +3,6 @@ import pickle
 import cv2
 import matplotlib.pylab as plt
 
-from numpy import dot
-from numpy.linalg import norm
-
 ACTION = {  (1, 0, 0, 0, 0, 0, 0):"L",
             (0, 1, 0, 0, 0, 0, 0):"R",
             (0, 0, 1, 0, 0, 0, 0):"F",
@@ -62,23 +59,6 @@ def read_pickle(file_path):
         print(f"The file {file_path} was not found.")
     except Exception as e:
         print(f"An error occurred: {e}")
-
-def split_dataset(dataset, ratio = 0.7):
-    """
-    This functions is used to split a dataset into training and testing 
-    """
-    # Divide dataset into training and testing
-    # Get the length of the sublists
-    total_length = len(dataset[0])  
-
-    # Calculate the split points
-    split_point = int(ratio * total_length)  # 70% of the total length
-
-    # Split the train and test
-    train_set = [dataset[0][:split_point], dataset[1][:split_point]]
-    test_set = [dataset[0][split_point:], dataset[1][split_point:]]
-    return train_set, test_set
- 
 
 def write_output_attention(index, configuration, attention_ranking, data_storage, dict_attention):
     env_name = configuration["env_name"]
@@ -151,10 +131,6 @@ def write_output_causal_discovery(index, configuration, edge_params_before, edge
             action = ACTION.get(tuple(keys_list[i][-7:]))
             image_path = f"Results/Causal_Discovery_result/{env_name}/img/{train_datetime}_{index}_{reward:.5f}_{timestep}_{action}.jpg"
             cv2.imwrite(image_path, image)
-
-def measure_cosine_distance(ob1, ob2):
-    cosine_diff = dot(ob1, ob2.T)/(norm(ob1) * norm(ob2))    
-    return cosine_diff
 
 def update_buffer(configuration, data_storage, episode, extend_image_buffer, image_mapping = {}, obs_pos_mapping = {}):
     if len(data_storage["replay_buffer"]) <= configuration["buffer_size"]: 

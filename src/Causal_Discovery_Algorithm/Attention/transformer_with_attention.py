@@ -1,8 +1,6 @@
 from tqdm import tqdm
-import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import wandb
                       
 FROZEN_LAKE_ENV = ["4x4FL", "8x8FL", "4x4FL_noisy_TV", "8x8FL_noisy_TV"]
@@ -70,46 +68,49 @@ def update_attention_dictionary(dict_attention_state_action, input_sequence, att
     
     return dict_attention_state_action
 
-def patch_attention(m):
-    forward_orig = m.forward
-    def wrap(*args, **kwargs):
-        kwargs["need_weights"] = True
-        kwargs["average_attn_weights"] = False
-        return forward_orig(*args, **kwargs)
-    m.forward = wrap
-
-class SaveOutput:
-    def __init__(self):
-        self.outputs = []
-
-    def __call__(self, module, module_in, module_out):
-        self.outputs.append(module_out[1])
-
-    def clear(self):
-        self.outputs = []
-
 class TransformerModel(nn.Module):
-    def __init__(self, input_dim, nhead, num_encoder_layers, num_decoder_layers, dim_feedforward, dropout):
+    """
+    Predict the last step of an episode from the steps before it.
+
+    Each step (o, a) goes through a learned embedding. The decoder is queried with a learned token, so the
+    model never sees the step that it has to predict.
+    """
+
+    def __init__(self, input_dim, nhead, num_encoder_layers, num_decoder_layers, hidden_size, dropout):
         super(TransformerModel, self).__init__()
 
+        self.embedding = nn.Linear(input_dim, hidden_size)
+        self.query = nn.Parameter(torch.randn(1, 1, hidden_size))
         self.transformer = nn.Transformer(
-            d_model=input_dim,
+            d_model=hidden_size,
             nhead=nhead,
             num_encoder_layers=num_encoder_layers,
             num_decoder_layers=num_decoder_layers,
-            dim_feedforward=dim_feedforward,
+            dim_feedforward=hidden_size,
             dropout=dropout
         )
+        self.output = nn.Linear(hidden_size, input_dim)
 
-    def forward(self, src, tgt):
-        src = src.unsqueeze(0)
-        tgt = tgt.unsqueeze(0)
-        tgt = tgt.unsqueeze(0)
-        src = src.permute(1, 0, 2)
-        tgt = tgt.permute(1, 0, 2)
+    def forward(self, steps):
+        """steps (T-1, input_dim) -> prediction of the last step (input_dim,)"""
+        src = self.embedding(steps).unsqueeze(1)
+        return self.output(self.transformer(src, self.query)).flatten()
 
-        output = self.transformer(src, tgt)
-        return output
+    @torch.no_grad()
+    def attention_score(self, steps):
+        """
+        Self-attention softmax(QK^T / sqrt(d_k)) of the last encoder layer, from the last input step to every
+        step, averaged over the heads. Computed without dropout, which would zero out some of the scores.
+        """
+        was_training = self.training
+        self.eval()
+        x = self.embedding(steps).unsqueeze(1)
+        *layers, last_layer = self.transformer.encoder.layers
+        for layer in layers:
+            x = layer(x)
+        _, weights = last_layer.self_attn(x, x, x, need_weights=True, average_attn_weights=True)
+        self.train(was_training)
+        return weights[0, -1]
 
 def train_attention(buffer, model_dict, env_name, lr, train_datetime, algorithm, num_attention): 
     X = []
@@ -128,24 +129,21 @@ def train_attention(buffer, model_dict, env_name, lr, train_datetime, algorithm,
         input_dim = 29
 
     nhead = 2  # Number of attention heads
-    if env_name in MH_ENV:
-        nhead = 1
-    if env_name in R_ENV_2:
-        nhead = 1
-        
-    num_encoder_layers = 6  # Number of encoder layers
-    num_decoder_layers = 6  # Number of decoder layers
-    dim_feedforward = 2048  # Dimension of the feedforward layer
+    num_encoder_layers = 2  # Number of encoder layers
+    num_decoder_layers = 2  # Number of decoder layers
+    hidden_size = 128  # Dimension of the step embedding and of the feedforward layer
     dropout = 0.1  # Dropout rate
 
     for episode in buffer:
+        if len(episode) < 2: # There is no step before the last one
+            continue
         inp_seq = episode[:-1]
         out_seq = episode[-1]
         X.append(torch.tensor(inp_seq))
         y.append(torch.tensor(out_seq))
 
     # if model_dict["attention_model"] is False:
-    model = TransformerModel(input_dim, nhead, num_encoder_layers, num_decoder_layers, dim_feedforward, dropout)
+    model = TransformerModel(input_dim, nhead, num_encoder_layers, num_decoder_layers, hidden_size, dropout)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     if model_dict["attention_model"] is True:
         checkpoint = torch.load(f'model/model_Transformer_{env_name}_{algorithm}_{num_attention}_{train_datetime}.pth')
@@ -154,65 +152,34 @@ def train_attention(buffer, model_dict, env_name, lr, train_datetime, algorithm,
 
     criterion = nn.MSELoss() 
 
-    save_output = SaveOutput()
-
     # Training loop
-    correct = 0
     dict_attention_state_action = {}
     if env_name in MH_ENV:
         index = 3
     elif env_name in R_ENV_1 or env_name in R_ENV_2:
         index = 3
     else:
-        index = 10000//len(X)
+        index = max(1, 10000//max(1, len(X)))
         
     for i in tqdm(range(index)):
         for input_sequence, target_output in zip(X, y):
 
-            input_sequence_t = torch.tensor(input_sequence, dtype=torch.float32)
-            target_output_t = torch.tensor(target_output, dtype=torch.float32)
+            input_sequence_t = input_sequence.float()
+            target_output_t = target_output.float()
 
-            optimizer.zero_grad()  
-
-            if i > index-2:
-
-                patch_attention(model.transformer.encoder.layers[-1].self_attn)
-
-                hook_handle = model.transformer.encoder.layers[-1].self_attn.register_forward_hook(save_output)  
-
-            # Forward pass
-            try:
-                predict_output = model(input_sequence_t, target_output_t)
-            except Exception as e:
-                print("Error", e)
-                src = input_sequence_t.unsqueeze(0)
-                tgt = target_output_t.unsqueeze(0)
-                print(src.shape)
-                print(tgt.shape)
-                continue
-
-            if i > index-2:
-                attention_weights = save_output.outputs[0][0].mean(dim=0)[-1]
+            # The attention scores are only collected in the last training iteration
+            if i == index-1:
+                attention_weights = model.attention_score(input_sequence_t)
                 update_attention_dictionary(dict_attention_state_action, input_sequence, attention_weights, env_name)
- 
-            save_output.clear()
 
-            # Compute loss
+            predict_output = model(input_sequence_t)
             loss = criterion(predict_output, target_output_t)
-            print(loss)
-            
-            # Backpropagation
+
+            optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
-            target_output = np.round(target_output_t.detach().numpy()).astype(int)
-            predict_output = np.round(predict_output.detach().numpy()).astype(int)
-            
-            # element wise comparison
-            if np.array_equal(target_output, predict_output):
-                correct += 1
-            
-            wandb.log({"loss_attention": loss})
+            wandb.log({"loss_attention": loss.item()})
 
     for item in dict_attention_state_action.keys():
         [current_value, current_count, state, action] = dict_attention_state_action[item]

@@ -1,20 +1,15 @@
-import math
-import gym as gym2
-import torch
-import numpy as np
-
 import copy
-from gymnasium import logger, spaces
-from gymnasium.core import Wrapper, ActionWrapper, ObservationWrapper, ObsType, Wrapper
-from numpy import dot
-from numpy.linalg import norm
-from simhash import Simhash
+import math
 import operator
 from functools import reduce
-from typing import Any
 
-import src.Causal_Discovery_Algorithm.AutoEncoder.image_encoder as image_encoder
-from src.Causal_Discovery_Algorithm.AutoEncoder.image_encoder import VAE_MG, VAE_MH, image_normalize
+import gym as gym2
+import numpy as np
+from gymnasium import spaces
+from gymnasium.core import ObservationWrapper, Wrapper
+
+import src.Causal_Discovery_Algorithm.utils as utils
+from src.Causal_Discovery_Algorithm.step_similarity import StepMatcher, load_encoder
 
 
 ACTION = {
@@ -25,17 +20,6 @@ ACTION = {
         4:[0, 0, 0, 0, 1, 0, 0],
         5:[0, 0, 0, 0, 0, 1, 0],
         6:[0, 0, 0, 0, 0, 0, 1],
-        }
-
-ACTION_NOISY = {
-        0:[1, 0, 0, 0, 0, 0, 0, 0],
-        1:[0, 1, 0, 0, 0, 0, 0, 0],
-        2:[0, 0, 1, 0, 0, 0, 0, 0],
-        3:[0, 0, 0, 1, 0, 0, 0, 0],
-        4:[0, 0, 0, 0, 1, 0, 0, 0],
-        5:[0, 0, 0, 0, 0, 1, 0, 0],
-        6:[0, 0, 0, 0, 0, 0, 1, 0],
-        7:[0, 0, 0, 0, 0, 0, 0, 1],
         }
 
 MH_ACTION = {
@@ -53,575 +37,163 @@ MH_ACTION = {
         11:[0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
         }
 
-FROZEN_LAKE_ENV = ["4x4FL", "8x8FL", "4x4FL_noisy_TV", "8x8FL_noisy_TV"]
-
-MH_ENV = ["MH_1", "MH_2", "MH_3", "MH_4", "MH_5", "MH_6", "MH_7", "MH_8", "MH_9", "MH_10"]
-
-def measure_cosine_distance(ob1, ob2):
-        cosine_diff = dot(ob1, ob2.T)/(norm(ob1) * norm(ob2))    
-        return cosine_diff
-
-class CausalBonus(Wrapper):
+class CausalReward:
     """
-    Adds an exploration bonus based on causality
+    Final intrinsic reward: r_causal^+ = (1 / sqrt(n)) * r_causal
+
+    n is the number of times that the crucial step has been encountered. The counts are kept in data_storage, so they
+    carry over when the causal graph is reconstructed.
     """
 
-    def __init__(self, env, intrinsic_reward, ob_diff_thres, configuration, model_dict, data_storage):
-        """A wrapper that adds an exploration bonus to crucial causality state.
+    def __init__(self, intrinsic_reward, configuration, model_dict, data_storage):
+        self.nodes = list(intrinsic_reward.keys())
+        self.rewards = list(intrinsic_reward.values())
+        self.count = data_storage["step_count"]
+        encoder = load_encoder(configuration, model_dict) if self.nodes else None
+        self.matcher = StepMatcher(configuration["env_name"], configuration["state_diff_policy"], encoder, self.nodes)
 
-        Args:
-            env: The environment to apply the wrapper
-            intrinsic_reward: The dictionary of intrinsic reward <- result of causal discovery step
-            ob_dff_thres: Threshold to compare the cosine distance between observation
+    def compute(self, step):
+        index = self.matcher.index(step)
+        if index is None:
+            return 0
+        node = self.nodes[index]
+        self.count[node] = self.count.get(node, 0) + 1
+        return self.rewards[index] / math.sqrt(self.count[node])
 
-        """
-        super().__init__(env)
-        self.intrinsic_reward = intrinsic_reward
-        self.previous_obs = None
-        self.previous_obs_flatten = None
-        self.ob_diff_thres = ob_diff_thres
+
+class SuccessRecorder:
+    """
+    Add the successful trajectories, collected while training the policy, to the buffer B.
+    """
+
+    def __init__(self, configuration, data_storage):
         self.configuration = configuration
-        
-        # Record data
         self.data_storage = data_storage
+        self.clear()
+
+    def clear(self):
         self.episode = []
+        self.images = []
         self.image_mapping = {}
-        self.extend_image_buffer = []
         self.obs_pos_mapping = {}
-        
-        # Encoding model
-        self.VAE = VAE_MG()
-        if model_dict["encoding_model"] is True:
-            checkpoint = torch.load(f'model/model_VAE_{configuration["env_name"]}_{configuration["algorithm"]}_{configuration["train_datetime"]}.pth')
-            self.VAE.load_state_dict(checkpoint['model_state_dict']) 
 
-        # Count reward parameters
-        self.ob_count = {}
-    
-        # Normalize intrinsic reward parameters
-        self.estimate_return = 0
-        self.intrinsic_return_buffer = []
-        self.delta = 0
-        self.mean = 0
-        self.var = 1
-        self.count = 0
-
-    def updated_normalize_reward_parameters(self):
-        if len(self.intrinsic_return_buffer) < 5:
-            self.intrinsic_return_buffer.append(self.estimate_return)
-        else:
-            print("return buffer", self.intrinsic_return_buffer)
-            batch_mean, batch_var, batch_count = np.mean(self.intrinsic_return_buffer), (np.std(self.intrinsic_return_buffer)+0.000001)**2, len(self.intrinsic_return_buffer)
-
-            delta = batch_mean - self.mean
-            total_count = self.count + batch_count
-            new_mean = self.mean + delta * batch_count / total_count
-            ma = self.var * self.count
-            mb = batch_var * batch_count 
-            M2 = ma + mb + np.square(delta) * self.count * batch_count / (self.count + batch_count)
-            new_var = M2 / (self.count + batch_count)
-
-            self.count = self.count + batch_count
-            self.var = new_var
-            self.mean = new_mean
-            print("new var", self.var)
-            print("new_mean", self.mean)
-
-            self.intrinsic_return_buffer = []
-            
-        self.estimate_return = 0
-
-    def record_extend_image_buffer(self):
-        self.extend_image_buffer.append(copy.deepcopy(self.previous_obs))
-    
-    def record_episode(self, step, terminated, truncated, reward):
-        if (terminated or truncated) and reward == 1 and self.data_storage["replay_buffer"] != []:
-            step = self.data_storage["replay_buffer"][0][-1]
+    def record(self, step, image=None):
         self.episode.append(step)
-    
-    def record_obs_pos_mapping(self, step, agent_pos, original_action):
-        self.obs_pos_mapping[tuple(step)] = [agent_pos, original_action]
+        if image is not None:
+            self.images.append(copy.deepcopy(image))
 
-    def record_image_mapping(self, step, agent_frame):
-        self.image_mapping[tuple(step)] = agent_frame
-    
-    def reset(
-        self, *, seed: int | None = None, options: dict[str, Any] | None = None
-    ) -> tuple[ObsType, dict[str, Any]]:
-        self.previous_obs, info = super().reset(seed=seed, options=options)
+    def end_episode(self, is_success):
+        if is_success:
+            if self.data_storage["replay_buffer"] != []:
+                # All episodes share the same goal-reaching step
+                self.episode[-1] = self.data_storage["replay_buffer"][0][-1]
+            utils.update_buffer(self.configuration, self.data_storage, self.episode, self.images, self.image_mapping, self.obs_pos_mapping)
+        self.clear()
+
+
+class CausalBonusFL(Wrapper):
+    """
+    Adds the causal intrinsic reward to the FrozenLake environments
+    """
+
+    def __init__(self, env, intrinsic_reward, configuration, model_dict, data_storage):
+        super().__init__(env)
+        self.causal_reward = CausalReward(intrinsic_reward, configuration, model_dict, data_storage)
+        self.recorder = SuccessRecorder(configuration, data_storage)
+
+    def reset(self, *, seed=None, options=None):
+        self.previous_obs, info = self.env.reset(seed=seed, options=options)
+        self.recorder.clear()
         return self.previous_obs, info
 
     def step(self, action):
-        if self.previous_obs is not None:
-            self.previous_obs_flatten = self.previous_obs.flatten()
-            temp_reward = []
-            
-            new_ob = np.array(self.previous_obs_flatten).reshape(7,7,3) 
-            new_ob = self.VAE.encoder(image_normalize(new_ob, self.configuration["env_name"]))
+        step = (int(self.previous_obs), int(action))
+        self.previous_obs, reward, terminated, truncated, info = self.env.step(int(action))
 
-            items = list(self.intrinsic_reward.items())
+        self.recorder.record(step)
+        if terminated or truncated:
+            self.recorder.end_episode(reward == 1)
 
-            for key, reward in items[1:]:
-
-                current_ob = np.array(key[:147]).reshape(7,7,3)   
-                current_ob = self.VAE.encoder(image_normalize(current_ob, self.configuration["env_name"]))
-
-                try:
-                    ob_diff = measure_cosine_distance(new_ob.detach().numpy(), current_ob.detach().numpy())
-                except Exception as e:
-                    print("Error:", e)
-                    print(new_ob)
-                    print(current_ob)
-                    continue
-            
-                # Check with state diff threshold
-                if tuple(key[-7:]) == tuple(ACTION.get(int(action))) and ob_diff > self.ob_diff_thres:
-                    if not temp_reward:
-                        temp_reward.append([key, reward, ob_diff])
-                    else:
-                        if ob_diff >= temp_reward[0][2]: # check with the last state diff that has been recorded in temp record
-                            temp_reward = []
-                            temp_reward.append([key, reward, ob_diff])
-                        else:
-                            continue
-
-            # If temp is empty then intrinsic_reward = 0
-            if not temp_reward:
-                intrinsic_reward = 0
-            else:
-                ob, intrinsic_reward = temp_reward[0][0], temp_reward[0][1] # this is the value of the reward that has been recorded
-                
-                # Update counting dictionary
-                pre_count = 0
-                if ob in self.ob_count:
-                    pre_count = self.ob_count[ob]
-                new_count = pre_count + 1
-                self.ob_count[ob] = new_count
-
-                if intrinsic_reward == 1: 
-                    intrinsic_reward = 0 
-                else:
-                    intrinsic_reward = 1 / math.sqrt(new_count) * intrinsic_reward
-                    # intrinsic_reward = intrinsic_reward
-                
-        else:
-            intrinsic_reward = 0
-        
-        self.record_extend_image_buffer()
-        agent_pos = self.env.get_agent_position()
-        agent_frame = self.env.get_frame()
+        return self.previous_obs, reward + self.causal_reward.compute(step), terminated, truncated, info
 
 
-        obs, reward, terminated, truncated, info = self.env.step(action)
+class CausalBonus(Wrapper):
+    """
+    Adds the causal intrinsic reward to the MiniGrid environments
+    """
 
-        action = ACTION.get(int(action))
-        step = np.concatenate((self.previous_obs_flatten, action)).tolist()
-        self.record_episode(step, terminated, truncated, reward)
-        self.record_obs_pos_mapping(step, agent_pos, action)
-        self.record_image_mapping(step, agent_frame)
-        
-        # Normalize reward
-        intrinsic_reward = intrinsic_reward/(np.sqrt(self.var))
+    def __init__(self, env, intrinsic_reward, configuration, model_dict, data_storage):
+        super().__init__(env)
+        self.causal_reward = CausalReward(intrinsic_reward, configuration, model_dict, data_storage)
+        self.recorder = SuccessRecorder(configuration, data_storage)
+
+    def reset(self, *, seed=None, options=None):
+        self.previous_obs, info = self.env.reset(seed=seed, options=options)
+        self.recorder.clear()
+        return self.previous_obs, info
+
+    def step(self, action):
+        action_vector = ACTION.get(int(action))
+        step = np.concatenate((self.previous_obs.flatten(), action_vector)).tolist()
+        self.recorder.record(step, self.previous_obs)
+        self.recorder.obs_pos_mapping[tuple(step)] = [self.env.get_wrapper_attr("get_agent_position")(), action_vector]
+
+        self.previous_obs, reward, terminated, truncated, info = self.env.step(action)
 
         if terminated or truncated:
-            self.updated_normalize_reward_parameters()
-            if reward == 1:
-                # Update data record
-                if len(self.data_storage["replay_buffer"]) <= self.configuration["buffer_size"]: 
-                    self.data_storage["replay_buffer"].append(self.episode)
-                    self.data_storage["image_mapping"].update(self.image_mapping)
-                    self.data_storage["obs_pos_mapping"].update(self.obs_pos_mapping)
-                    self.data_storage["image_encoding_buffer"] += self.extend_image_buffer
-                else:
-                    remove_ep = self.data_storage["replay_buffer"].pop(0)
-                    self.data_storage["replay_buffer"].append(self.episode)
-                    self.data_storage["image_mapping"].update(self.image_mapping)
-                    self.data_storage["obs_pos_mapping"].update(self.obs_pos_mapping)
-                    self.data_storage["image_encoding_buffer"] = self.data_storage["image_encoding_buffer"][len(remove_ep):] + self.extend_image_buffer
+            self.recorder.end_episode(reward == 1)
 
-            self.episode = []
-            self.image_mapping = {}
-            self.extend_image_buffer = []
-            self.obs_pos_mapping = {}
+        return self.previous_obs, reward + self.causal_reward.compute(step), terminated, truncated, info
 
-        final_reward = reward + intrinsic_reward
-
-        if self.estimate_return == 0:
-            self.estimate_return = final_reward
-        else:
-            self.estimate_return = self.estimate_return * 0.99 + final_reward 
-
-        self.previous_obs = obs
-
-        return obs, final_reward, terminated, truncated, info
 
 class CausalBonusMH(gym2.Wrapper):
     """
-    Adds an exploration bonus based on causality
+    Adds the causal intrinsic reward to the MiniHack environments
     """
 
-    def __init__(self, env, intrinsic_reward, ob_diff_thres, configuration, model_dict, data_storage):
-        """A wrapper that adds an exploration bonus to crucial causality state.
-
-        Args:
-            env: The environment to apply the wrapper
-            intrinsic_reward: The dictionary of intrinsic reward <- result of causal discovery step
-            ob_dff_thres: Threshold to compare the cosine distance between observation
-
-        """
+    def __init__(self, env, intrinsic_reward, configuration, model_dict, data_storage):
         super().__init__(env)
-        self.intrinsic_reward = intrinsic_reward
-        self.previous_obs = None
-        self.previous_obs_flatten = None
-        self.ob_diff_thres = ob_diff_thres
-        self.configuration = configuration
-        
-        # Record data
-        self.data_storage = data_storage
-        self.episode = []
-        self.image_mapping = {}
-        self.extend_image_buffer = []
-        self.obs_pos_mapping = {}
-        self.ob_count = {}
-        self.estimate_return = 0
-
-        # Encoding Model
-        self.VAE = VAE_MH()
-        if model_dict["encoding_model"] is True:
-            checkpoint = torch.load(f'model/model_VAE_{configuration["env_name"]}_{configuration["algorithm"]}_{configuration["train_datetime"]}.pth')
-            self.VAE.load_state_dict(checkpoint['model_state_dict']) 
-
-        # Count reward parameters
-        self.ob_count = {}
-    
-        # Normalize intrinsic reward parameters
-        self.estimate_return = 0
-        self.intrinsic_return_buffer = []
-        self.delta = 0
-        self.mean = 0
-        self.var = 1
-        self.count = 0
-
-    
-    def record_extend_image_buffer(self):
-        self.extend_image_buffer.append(copy.deepcopy(self.previous_obs))
-    
-    def record_episode(self, step, terminated, reward):
-        if terminated and reward == 1 and self.data_storage["replay_buffer"] != []:
-            step = self.data_storage["replay_buffer"][0][-1]
-        self.episode.append(step)
-    
-    def record_obs_pos_mapping(self, step, agent_pos, original_action):
-        self.obs_pos_mapping[tuple(step)] = [agent_pos, original_action]
-
-    def record_image_mapping(self, step, agent_frame):
-        self.image_mapping[tuple(step)] = agent_frame
-
-    def updated_normalize_reward_parameters(self):
-        if len(self.intrinsic_return_buffer) < 5:
-            self.intrinsic_return_buffer.append(self.estimate_return)
-        else:
-            print("return buffer", self.intrinsic_return_buffer)
-            batch_mean, batch_var, batch_count = np.mean(self.intrinsic_return_buffer), (np.std(self.intrinsic_return_buffer)+0.000001)**2, len(self.intrinsic_return_buffer)
-
-            delta = batch_mean - self.mean
-            total_count = self.count + batch_count
-            new_mean = self.mean + delta * batch_count / total_count
-            ma = self.var * self.count
-            mb = batch_var * batch_count 
-            M2 = ma + mb + np.square(delta) * self.count * batch_count / (self.count + batch_count)
-            new_var = M2 / (self.count + batch_count)
-
-            self.count = self.count + batch_count
-            self.var = new_var
-            self.mean = new_mean
-            print("new var", self.var)
-            print("new_mean", self.mean)
-
-            self.intrinsic_return_buffer = []
-            
-        self.estimate_return = 0
+        self.causal_reward = CausalReward(intrinsic_reward, configuration, model_dict, data_storage)
+        self.recorder = SuccessRecorder(configuration, data_storage)
 
     def reset(self, **kwargs):
         obs = self.env.reset(**kwargs)
         self.previous_obs = obs["colors"]
+        self.recorder.clear()
         return obs
 
     def step(self, action):
-    
-        if self.previous_obs is not None:
-            self.previous_obs_flatten = self.previous_obs.flatten()
-            temp_reward = []
-            
-            new_ob = np.array(self.previous_obs).reshape(21,79)
-            new_ob = torch.mean(self.VAE.encoder(image_normalize(new_ob, self.configuration["env_name"])))
-
-            items = list(self.intrinsic_reward.items())
-
-            for key, reward in items[1:]:
-
-                current_ob = np.array(key[:1659]).reshape(21, 79)  
-                current_ob = torch.mean(self.VAE.encoder(image_normalize(current_ob, self.configuration["env_name"])))
-
-                try:
-                    ob_diff = measure_cosine_distance(new_ob.detach().numpy(), current_ob.detach().numpy())
-                except Exception as e:
-                    print("Error:", e)
-                    print(new_ob)
-                    print(current_ob)
-                    continue
-            
-                # Check with state diff threshold
-                if tuple(key[-10:]) == tuple(MH_ACTION.get(int(action))) and ob_diff > self.ob_diff_thres:
-                    if not temp_reward:
-                        temp_reward.append([key, reward, ob_diff])
-                    else:
-                        if ob_diff >= temp_reward[0][2]: # check with the last state diff that has been recorded in temp record
-                            temp_reward = []
-                            temp_reward.append([key, reward, ob_diff])
-                        else:
-                            continue
-
-            # If temp is empty then intrinsic_reward = 0
-            if not temp_reward:
-                intrinsic_reward = 0
-            else:
-                ob, intrinsic_reward = temp_reward[0][0], temp_reward[0][1] # this is the value of the reward that has been recorded
-                
-                # Update counting dictionary
-                pre_count = 0
-                if ob in self.ob_count:
-                    pre_count = self.ob_count[ob]
-                new_count = pre_count + 1
-                self.ob_count[ob] = new_count
-
-                if intrinsic_reward == 1: 
-                    intrinsic_reward = 0 
-                else:
-                    intrinsic_reward = 1 / math.sqrt(new_count) * intrinsic_reward
-                
-        else:
-            intrinsic_reward = 0
-        
-        self.record_extend_image_buffer()
+        step = np.concatenate((self.previous_obs.flatten(), MH_ACTION.get(int(action)))).tolist()
+        self.recorder.record(step, self.previous_obs)
 
         obs, reward, terminated, info = self.env.step(action)
-
-        action = MH_ACTION.get(int(action))
-        step = np.concatenate((self.previous_obs_flatten, action)).tolist()
-
-        self.record_episode(step, terminated, reward)
-        
-        # Normalize reward
-        intrinsic_reward = intrinsic_reward/(np.sqrt(self.var))
-
-        if terminated:
-            self.updated_normalize_reward_parameters()
-            # Update data record
-            if reward == 1:
-                if len(self.data_storage["replay_buffer"]) <= self.configuration["buffer_size"]: 
-                    self.data_storage["replay_buffer"].append(self.episode)
-                    self.data_storage["image_encoding_buffer"] += self.extend_image_buffer
-                else:
-                    remove_ep = self.data_storage["replay_buffer"].pop(0)
-                    self.data_storage["replay_buffer"].append(self.episode)
-                    self.data_storage["image_encoding_buffer"] = self.data_storage["image_encoding_buffer"][len(remove_ep):] + self.extend_image_buffer
-
-            self.episode = []
-            self.extend_image_buffer = []
-
-        final_reward = reward + intrinsic_reward
-
-        if self.estimate_return == 0:
-            self.estimate_return = final_reward
-        else:
-            self.estimate_return = self.estimate_return * 0.99 + final_reward 
-
-
         self.previous_obs = obs["colors"]
 
-        return obs, final_reward, terminated, info
+        if terminated:
+            self.recorder.end_episode(reward == 1)
 
-class CausalBonusR(Wrapper):
+        return obs, reward + self.causal_reward.compute(step), terminated, info
+
+
+class CausalSubgoalR(Wrapper):
     """
-    Adds an exploration bonus based on causality
+    Provides the nodes of the causal tree as subgoals for HRL in the robotic environments
     """
 
-    def __init__(self, env, intrinsic_reward, ob_diff_thres, configuration, model_dict, data_storage):
-        """A wrapper that adds an exploration bonus to crucial causality state.
-
-        Args:
-            env: The environment to apply the wrapper
-            intrinsic_reward: The dictionary of intrinsic reward <- result of causal discovery step
-            ob_dff_thres: Threshold to compare the cosine distance between observation
-
-        """
+    def __init__(self, env, data_storage):
         super().__init__(env)
-        self.intrinsic_reward = intrinsic_reward
-        self.causal_subgoals = self.create_causal_subgoal_dict(self.intrinsic_reward)
-        self.previous_obs = None
-        self.previous_obs_flatten = None
-        self.ob_diff_thres = ob_diff_thres
-        self.configuration = configuration
-        
-        # Record data
         self.data_storage = data_storage
-        self.episode = []
-        self.image_mapping = {}
-        self.extend_image_buffer = []
-        self.obs_pos_mapping = {}
+        probability = data_storage["subgoal_probability"]
+        # The subgoal is the position that is achieved by executing the step
+        self.subgoals = [data_storage["obs_pos_mapping"][node] for node in probability]
+        self.probability = list(probability.values())
 
-        # Count reward parameters
-        self.ob_count = {}
-    
-        # Normalize intrinsic reward parameters
-        self.estimate_return = 0
-        self.intrinsic_return_buffer = []
-        self.delta = 0
-        self.mean = 0
-        self.var = 1
-        self.count = 0
-    
-    def updated_normalize_reward_parameters(self):
-        if len(self.intrinsic_return_buffer) < 5:
-            self.intrinsic_return_buffer.append(self.estimate_return)
-        else:
-            print("return buffer", self.intrinsic_return_buffer)
-            batch_mean, batch_var, batch_count = np.mean(self.intrinsic_return_buffer), (np.std(self.intrinsic_return_buffer)+0.000001)**2, len(self.intrinsic_return_buffer)
+    def has_causal_subgoal(self):
+        return len(self.subgoals) > 0
 
-            delta = batch_mean - self.mean
-            total_count = self.count + batch_count
-            new_mean = self.mean + delta * batch_count / total_count
-            ma = self.var * self.count
-            mb = batch_var * batch_count 
-            M2 = ma + mb + np.square(delta) * self.count * batch_count / (self.count + batch_count)
-            new_var = M2 / (self.count + batch_count)
+    def sample_causal_subgoal(self):
+        return self.subgoals[np.random.choice(len(self.subgoals), p=self.probability)]
 
-            self.count = self.count + batch_count
-            self.var = new_var
-            self.mean = new_mean
-
-            self.intrinsic_return_buffer = []
-            
-        self.estimate_return = 0
-    
-    def create_causal_subgoal_dict(self, intrinsic_reward):
-        keys = list(intrinsic_reward.keys())[1:]
-        count_depth = {}
-        subgoal_sample = []
-        for i in range(len(keys)):
-            if i == 0:
-                count_depth[keys[i]] = 1
-            if i > 0:
-                if intrinsic_reward.get(keys[i]) == intrinsic_reward.get(keys[i-1]):
-                    count_depth[keys[i]] = count_depth.get(keys[i-1])
-                else:
-                    count_depth[keys[i]] = count_depth.get(keys[i-1]) + 1
-        causal_subgoals_probability = {key: 1 / value for key, value in count_depth.items()}
-        coefficient = {key: value/sum(causal_subgoals_probability.values())*10 for key, value in causal_subgoals_probability.items()}
-        for key in coefficient:
-            counts = coefficient.get(key)
-            for _ in range(int(counts)):
-                subgoal_sample.append(key)
-        return subgoal_sample
-
-    
-    def record_episode(self, step, terminated, truncated, reward):
-        if (terminated or truncated) and reward == 0 and self.data_storage["replay_buffer"] != []:
-            step = self.data_storage["replay_buffer"][0][-1]
-        self.episode.append(step)
-
-    def record_obs_pos_mapping(self, step, achieved_goal):
-        self.obs_pos_mapping[tuple(step)] = achieved_goal
-
-    def reset(
-        self, *, seed: int | None = None, options: dict[str, Any] | None = None
-    ) -> tuple[ObsType, dict[str, Any]]:
-        self.previous_obs, info = super().reset(seed=seed, options=options)
-        return self.previous_obs, info
-
-    def step(self, action):
-        if self.previous_obs is not None:
-            self.previous_obs_extract = self.previous_obs["observation"]
-
-            temp_reward = []
-            
-            new_ob = np.array(self.previous_obs_extract)
-
-            items = list(self.intrinsic_reward.items())
-
-            for key, reward in items[1:]:
-
-                current_ob = np.array(key)[:-4]
-                current_action = np.array(key)[-4:]
-
-                try:
-                    ob_diff = measure_cosine_distance(new_ob, current_ob)
-                    action_diff =  measure_cosine_distance(np.array(action), current_action)
-                except Exception as e:
-                    print("Error:", e)
-                    print(new_ob)
-                    print(current_ob)
-                    continue
-            
-                # Check with state diff threshold
-                if action_diff > self.ob_diff_thres and ob_diff > self.ob_diff_thres:
-                    if not temp_reward:
-                        temp_reward.append([key, reward, ob_diff])
-                    else:
-                        if ob_diff >= temp_reward[0][2]: # check with the last state diff that has been recorded in temp record
-                            temp_reward = []
-                            temp_reward.append([key, reward, ob_diff])
-                        else:
-                            continue
-
-            # If temp is empty then intrinsic_reward = 0
-            if not temp_reward:
-                intrinsic_reward = 0
-            else:
-                ob, intrinsic_reward = temp_reward[0][0], temp_reward[0][1] # this is the value of the reward that has been recorded
-                
-                # Update counting dictionary
-                pre_count = 0
-                if ob in self.ob_count:
-                    pre_count = self.ob_count[ob]
-                new_count = pre_count + 1
-                self.ob_count[ob] = new_count
-
-                if intrinsic_reward == 1: 
-                    intrinsic_reward = 0 
-                else:
-                    intrinsic_reward = 1 / math.sqrt(new_count) * intrinsic_reward                
-        else:
-            intrinsic_reward = 0
-
-        obs, reward, terminated, truncated, info = self.env.step(action)
-        achieved_goal = obs["achieved_goal"]
-
-        step = np.concatenate((self.previous_obs_extract, action)).tolist()
-        self.record_episode(step, terminated, truncated, reward)
-        
-        self.record_obs_pos_mapping(step, achieved_goal)
-        # Normalize reward
-        intrinsic_reward = intrinsic_reward/(np.sqrt(self.var))
-
-        if terminated or truncated:
-            self.updated_normalize_reward_parameters()
-
-            self.episode = []
-            self.obs_pos_mapping = {}
-
-        final_reward = reward + intrinsic_reward
-
-        if self.estimate_return == 0:
-            self.estimate_return = final_reward
-        else:
-            self.estimate_return = self.estimate_return * 0.99 + final_reward 
-
-        self.previous_obs = obs
-
-        return obs, final_reward, terminated, truncated, info
-        
 
 class FlatObsWrapper_ImageOnly(ObservationWrapper):
     def __init__(self, env, maxStrLen=96):

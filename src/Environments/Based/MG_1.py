@@ -8,6 +8,8 @@ from minigrid.core.mission import MissionSpace
 from minigrid.core.roomgrid import RoomGrid
 from minigrid.core.world_object import Ball
 
+from src.Environments.Based.noisy_tv import white_noise_observation
+
 
 class MG_1(RoomGrid):
     def __init__(self, max_steps = None, **kwargs):
@@ -86,7 +88,7 @@ class MG_1_noisy_TV(RoomGrid):
             ordered_placeholders=[COLOR_NAMES, ["box", "key"]],
         )
 
-        room_size = 6
+        room_size = 4
         if max_steps is None:
             max_steps = 16 * room_size**2
 
@@ -139,7 +141,7 @@ class MG_1_noisy_TV(RoomGrid):
 
         if action == self.actions.done:
             info = {}
-            obs = {"image":np.random.randint(0, 256, size=(7, 7, 3), dtype=np.uint8), "direction": self.agent_dir, "mission": self.mission}
+            obs = {"image":white_noise_observation(), "direction": self.agent_dir, "mission": self.mission}
 
         if action == self.actions.pickup:
             if self.carrying and self.carrying == self.obj:
